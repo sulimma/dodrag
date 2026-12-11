@@ -55,7 +55,7 @@ func TestDatabaseVersionStampAndPatchReopen(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s, err = NewStoreWithBuildInfo(path, false, BuildInfo{Version: "0.8.1rc", BuildTime: "2026-11-07T10:00:00Z"})
+	s, err = NewStoreWithBuildInfo(path, false, BuildInfo{Version: "0.8.1rc2", BuildTime: "2026-11-07T10:00:00Z"})
 	if err != nil {
 		t.Fatal(err)
 	}

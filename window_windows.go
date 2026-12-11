@@ -73,7 +73,9 @@ const (
 	swpNoActivate      = 0x0010
 	swpFrameChanged    = 0x0020
 	swpShowWindow      = 0x0040
+	swpNoSendChanging  = 0x0400
 	swShowNormal       = 1
+	swShowMaximized    = 3
 	swRestore          = 9
 
 	wmSize            = 0x0005
@@ -163,19 +165,44 @@ type desktopMonitor struct {
 	DPI         uint32
 }
 
+// A free mini position uses physical offsets from its monitor's work area.
+// A nil offset anchors the window to a corner as the window size changes.
+type miniWindowPlacement struct {
+	monitor string
+	corner  string
+	offset  *winPoint
+}
+
+func freeMiniWindowPlacement(rect winRect, monitor desktopMonitor) miniWindowPlacement {
+	return miniWindowPlacement{
+		monitor: monitor.DeviceName,
+		offset:  &winPoint{X: rect.Left - monitor.WorkArea.Left, Y: rect.Top - monitor.WorkArea.Top},
+	}
+}
+
+func (p miniWindowPlacement) bounds(work winRect, width, height int32) (winRect, string) {
+	if p.offset != nil {
+		x, y := work.Left+p.offset.X, work.Top+p.offset.Y
+		return fitWindowRect(winRect{Left: x, Top: y, Right: x + width, Bottom: y + height}, work), p.corner
+	}
+	x, y, corner := computeCornerPosition(work, p.corner, width, height)
+	return winRect{Left: x, Top: y, Right: x + width, Bottom: y + height}, corner
+}
+
 var (
 	inMiniModeAtomic    atomic.Bool
+	expandingMiniAtomic atomic.Bool
 	subclassedHWND      uintptr
 	origWndProc         atomic.Uintptr
 	appInstanceForHooks atomic.Pointer[App]
 
 	// UI-thread drag state for magnetic corner snapping
-	isDraggingMini     atomic.Bool
-	dragOffsetX        int32
-	dragOffsetY        int32
-	isCurrentlySnapped bool
-	snappedMonitorName string
-	snappedCornerName  string
+	isDraggingMini   atomic.Bool
+	dragOffsetX      int32
+	dragOffsetY      int32
+	miniDragMoved    bool
+	miniDragRevision uint64
+	miniDragSnap     miniWindowPlacement
 
 	subclassWndProcPtr uintptr
 	enumMonitorsCbPtr  = syscall.NewCallback(enumMonitorsCallback)
@@ -301,9 +328,8 @@ func computeCornerPosition(work winRect, corner string, physW int32, physH int32
 	}
 }
 
-// findMagneticSnapCorner checks if (freeLeft, freeTop) is within snapThreshold of any corner of any connected monitor.
-func findMagneticSnapCorner(freeLeft int32, freeTop int32, physW int32, physH int32) (bool, int32, int32, string, string) {
-	monitors := getConnectedMonitors()
+// Snap when both window edges are close to a work-area corner.
+func findMagneticSnapCorner(monitors []desktopMonitor, freeLeft, freeTop, physW, physH int32) (bool, int32, int32, string, string) {
 	corners := []string{"bottom-left", "top-left", "top-right", "bottom-right"}
 
 	var bestDist int32 = 0x7FFFFFFF
@@ -312,11 +338,7 @@ func findMagneticSnapCorner(freeLeft int32, freeTop int32, physW int32, physH in
 	var bestMon, bestCorner string
 
 	for _, m := range monitors {
-		scale := float64(m.DPI) / 96.0
-		if scale < 1.0 {
-			scale = 1.0
-		}
-		threshold := int32(120.0 * scale)
+		threshold := int32(32 * max(m.DPI, 96) / 96)
 
 		for _, c := range corners {
 			tx, ty, resolvedC := computeCornerPosition(m.WorkArea, c, physW, physH)
@@ -337,45 +359,6 @@ func findMagneticSnapCorner(freeLeft int32, freeTop int32, physW int32, physH in
 	}
 
 	return found, bestX, bestY, bestMon, bestCorner
-}
-
-// findNearestCornerAcrossMonitors finds the closest corner of whichever connected monitor contains (or is closest to) the rect center.
-func findNearestCornerAcrossMonitors(r winRect) (int32, int32, string, string) {
-	monitors := getConnectedMonitors()
-	physW := r.Right - r.Left
-	physH := r.Bottom - r.Top
-	cx := (r.Left + r.Right) / 2
-	cy := (r.Top + r.Bottom) / 2
-
-	targetMon := monitors[0]
-	for _, m := range monitors {
-		if cx >= m.MonitorArea.Left && cx <= m.MonitorArea.Right &&
-			cy >= m.MonitorArea.Top && cy <= m.MonitorArea.Bottom {
-			targetMon = m
-			break
-		}
-	}
-
-	midX := (targetMon.WorkArea.Left + targetMon.WorkArea.Right) / 2
-	midY := (targetMon.WorkArea.Top + targetMon.WorkArea.Bottom) / 2
-
-	var corner string
-	if cy < midY {
-		if cx < midX {
-			corner = "top-left"
-		} else {
-			corner = "top-right"
-		}
-	} else {
-		if cx < midX {
-			corner = "bottom-left"
-		} else {
-			corner = "bottom-right"
-		}
-	}
-
-	tx, ty, resolvedC := computeCornerPosition(targetMon.WorkArea, corner, physW, physH)
-	return tx, ty, targetMon.DeviceName, resolvedC
 }
 
 func ensureSystemMenuItems(hwnd uintptr) {
@@ -482,9 +465,13 @@ func subclassWndProc(hwnd uintptr, msg uint32, wparam uintptr, lparam uintptr) u
 		}
 
 	case wmDpiChanged:
+		if expandingMiniAtomic.Load() {
+			// The interpolation already works in physical screen coordinates.
+			return 0
+		}
 		if inMiniModeAtomic.Load() {
 			// Recompute logical mini dimensions after Wails' DPI handling is suppressed.
-			if app != nil {
+			if app != nil && !isDraggingMini.Load() {
 				go app.onDisplayChange()
 			}
 			return 0
@@ -492,7 +479,7 @@ func subclassWndProc(hwnd uintptr, msg uint32, wparam uintptr, lparam uintptr) u
 
 	case wmMouseActivate:
 		if inMiniModeAtomic.Load() {
-			// The mini window is docked with SWP_NOACTIVATE and stays inactive; an inactive
+			// The mini window can be shown with SWP_NOACTIVATE; an inactive
 			// host drops mouse buttons, including right-clicks, before WebView2 delivers them.
 			procSetForegroundWindow.Call(hwnd)
 			return maActivate
@@ -508,7 +495,7 @@ func subclassWndProc(hwnd uintptr, msg uint32, wparam uintptr, lparam uintptr) u
 		if app != nil && (cmd == scMinimize || wparam == sysMenuMinimizeID) {
 			before := app.nativeWindowMode()
 			revision := app.modeRevision.Load()
-			target, focusOnly := nativeMinimizeTarget(before, getForegroundWindowNative() == hwnd)
+			target, focusOnly := app.nativeMinimizeTarget(before, getForegroundWindowNative() == hwnd)
 			if focusOnly {
 				// Do not restore/reposition a visible background window: that
 				// would change its normal/maximized geometry on activation.
@@ -534,14 +521,16 @@ func subclassWndProc(hwnd uintptr, msg uint32, wparam uintptr, lparam uintptr) u
 		}
 
 	case wmEnterSizeMove:
-		if inMiniModeAtomic.Load() {
+		if app != nil && inMiniModeAtomic.Load() {
 			var pt winPoint
 			procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
 			if r, ok := getWindowRectNative(hwnd); ok {
 				dragOffsetX = pt.X - r.Left
 				dragOffsetY = pt.Y - r.Top
+				miniDragMoved = false
+				miniDragRevision = app.modeRevision.Load()
+				miniDragSnap = miniWindowPlacement{}
 				isDraggingMini.Store(true)
-				isCurrentlySnapped = false
 			}
 		}
 
@@ -555,49 +544,28 @@ func subclassWndProc(hwnd uintptr, msg uint32, wparam uintptr, lparam uintptr) u
 			freeLeft := pt.X - dragOffsetX
 			freeTop := pt.Y - dragOffsetY
 
-			if ok, tx, ty, monName, cornerName := findMagneticSnapCorner(freeLeft, freeTop, physW, physH); ok {
-				r.Left = tx
-				r.Top = ty
-				r.Right = tx + physW
-				r.Bottom = ty + physH
-				isCurrentlySnapped = true
-				snappedMonitorName = monName
-				snappedCornerName = cornerName
-			} else {
-				r.Left = freeLeft
-				r.Top = freeTop
-				r.Right = freeLeft + physW
-				r.Bottom = freeTop + physH
-				isCurrentlySnapped = false
+			miniDragMoved = true
+			miniDragSnap = miniWindowPlacement{}
+			if ok, x, y, monitor, corner := findMagneticSnapCorner(getConnectedMonitors(), freeLeft, freeTop, physW, physH); ok {
+				freeLeft, freeTop = x, y
+				miniDragSnap = miniWindowPlacement{monitor: monitor, corner: corner}
 			}
+			*r = winRect{Left: freeLeft, Top: freeTop, Right: freeLeft + physW, Bottom: freeTop + physH}
 			return 1
 		}
 
 	case wmExitSizeMove:
-		if inMiniModeAtomic.Load() && isDraggingMini.Load() {
-			isDraggingMini.Store(false)
-			if isCurrentlySnapped && snappedCornerName != "" {
-				monName := snappedMonitorName
-				cornerName := snappedCornerName
-				if app != nil {
-					go app.onMiniWindowSnapped(monName, cornerName)
+		if isDraggingMini.Swap(false) && inMiniModeAtomic.Load() && miniDragMoved && app != nil {
+			placement := miniDragSnap
+			if placement.corner == "" {
+				if rect, ok := getWindowRectNative(hwnd); ok {
+					info, _ := getWindowMonitorInfoNative(hwnd)
+					monitor, _ := resolveMonitorOrPrimary(syscall.UTF16ToString(info.SzDevice[:]))
+					placement = freeMiniWindowPlacement(rect, monitor)
 				}
-			} else if r, ok := getWindowRectNative(hwnd); ok {
-				tx, ty, monName, cornerName := findNearestCornerAcrossMonitors(r)
-				physW := r.Right - r.Left
-				physH := r.Bottom - r.Top
-				procSetWindowPos.Call(
-					hwnd,
-					hwndTopMost,
-					uintptr(tx),
-					uintptr(ty),
-					uintptr(physW),
-					uintptr(physH),
-					swpNoActivate|swpShowWindow,
-				)
-				if app != nil {
-					go app.onMiniWindowSnapped(monName, cornerName)
-				}
+			}
+			if placement.monitor != "" {
+				go app.onMiniWindowMoved(placement, miniDragRevision)
 			}
 		}
 
@@ -690,15 +658,13 @@ func getWindowStyleNative(hwnd uintptr) uintptr {
 	return style
 }
 
-func applyMiniWindowBoundsNative(hwnd uintptr, targetMonitor string, corner string, logicalW int, logicalH int, activate bool) (string, string) {
+func applyMiniWindowBoundsNative(hwnd uintptr, placement miniWindowPlacement, logicalW, logicalH int, activate, animate bool) miniWindowPlacement {
 	if hwnd == 0 {
-		return targetMonitor, corner
+		return placement
 	}
 
-	mon, _ := resolveMonitorOrPrimary(targetMonitor)
-	if corner == "" {
-		corner = "bottom-left"
-	}
+	mon, _ := resolveMonitorOrPrimary(placement.monitor)
+	placement.monitor = mon.DeviceName
 
 	scale := float64(mon.DPI) / 96.0
 	if scale <= 0 {
@@ -707,13 +673,15 @@ func applyMiniWindowBoundsNative(hwnd uintptr, targetMonitor string, corner stri
 	physW := int32(float64(logicalW) * scale)
 	physH := int32(float64(logicalH) * scale)
 
-	x, y, resolvedCorner := computeCornerPosition(mon.WorkArea, corner, physW, physH)
+	bounds, corner := placement.bounds(mon.WorkArea, physW, physH)
+	placement.corner = corner
 
 	inMiniModeAtomic.Store(true)
 
 	// Restore before positioning. WINDOWPLACEMENT uses workspace coordinates;
 	// this helper works exclusively with physical screen rectangles.
-	if isWindowMinimizedNative(hwnd) {
+	wasMinimized := isWindowMinimizedNative(hwnd)
+	if wasMinimized {
 		procShowWindow.Call(hwnd, swRestore)
 	}
 
@@ -724,6 +692,10 @@ func applyMiniWindowBoundsNative(hwnd uintptr, targetMonitor string, corner stri
 		procSetWindowLongPtrW.Call(hwnd, gwlStyle, framelessStyle)
 	}
 
+	if animate && !wasMinimized {
+		animateMiniTransitionNative(hwnd, bounds, 0)
+	}
+
 	flags := uintptr(swpFrameChanged | swpShowWindow)
 	if !activate {
 		flags |= swpNoActivate
@@ -731,10 +703,10 @@ func applyMiniWindowBoundsNative(hwnd uintptr, targetMonitor string, corner stri
 	procSetWindowPos.Call(
 		hwnd,
 		hwndTopMost,
-		uintptr(x),
-		uintptr(y),
-		uintptr(physW),
-		uintptr(physH),
+		uintptr(bounds.Left),
+		uintptr(bounds.Top),
+		uintptr(bounds.Right-bounds.Left),
+		uintptr(bounds.Bottom-bounds.Top),
 		flags,
 	)
 
@@ -744,27 +716,32 @@ func applyMiniWindowBoundsNative(hwnd uintptr, targetMonitor string, corner stri
 		actualScale := float64(actualDPI) / 96.0
 		physW = int32(float64(logicalW) * actualScale)
 		physH = int32(float64(logicalH) * actualScale)
-		x, y, resolvedCorner = computeCornerPosition(mon.WorkArea, resolvedCorner, physW, physH)
+		bounds, _ = placement.bounds(mon.WorkArea, physW, physH)
 		procSetWindowPos.Call(
 			hwnd,
 			hwndTopMost,
-			uintptr(x),
-			uintptr(y),
-			uintptr(physW),
-			uintptr(physH),
+			uintptr(bounds.Left),
+			uintptr(bounds.Top),
+			uintptr(bounds.Right-bounds.Left),
+			uintptr(bounds.Bottom-bounds.Top),
 			swpNoZOrder|swpNoActivate,
 		)
 	}
 
 	updateTaskbarSystemMenu(hwnd, true)
-	return mon.DeviceName, resolvedCorner
+	return placement
 }
 
-func getWindowWorkAreaNative(hwnd uintptr) winRect {
+func getWindowMonitorInfoNative(hwnd uintptr) (monitorInfoExW, bool) {
 	monitor, _, _ := procMonitorFromWindow.Call(hwnd, 2) // MONITOR_DEFAULTTONEAREST
 	var info monitorInfoExW
 	info.CbSize = uint32(unsafe.Sizeof(info))
-	if result, _, _ := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&info))); result != 0 {
+	result, _, _ := procGetMonitorInfoW.Call(monitor, uintptr(unsafe.Pointer(&info)))
+	return info, result != 0
+}
+
+func getWindowWorkAreaNative(hwnd uintptr) winRect {
+	if info, ok := getWindowMonitorInfoNative(hwnd); ok {
 		return info.RcWork
 	}
 	return getPrimaryWorkArea()
@@ -808,21 +785,11 @@ func restoreNormalWindowBoundsNative(hwnd uintptr, savedStyle uintptr, savedRect
 		return savedRect
 	}
 
-	inMiniModeAtomic.Store(false)
-
 	// Apply normal style and bounds before showing an iconic window. Restoring
 	// first would expose its previous mini-sized placement for one native frame.
 	wasMinimized := isWindowMinimizedNative(hwnd)
 	deferred := len(deferPresentation) != 0 && deferPresentation[0]
-
-	restoredStyle := uintptr(wsOverlappedWindow | wsVisible)
-	if savedStyle != 0 {
-		restoredStyle = (savedStyle &^ (wsPopup | wsMinimize | wsMaximize)) | wsOverlappedWindow | wsVisible
-	}
-	if deferred && wasMinimized {
-		restoredStyle |= wsMinimize
-	}
-	procSetWindowLongPtrW.Call(hwnd, gwlStyle, restoredStyle)
+	applyNormalWindowStyleNative(hwnd, savedStyle, deferred && wasMinimized)
 
 	// Ensure savedRect lies on a currently connected monitor; otherwise fall back to Monitor 1 (Primary Monitor)
 	w := savedRect.Right - savedRect.Left
@@ -858,6 +825,15 @@ func restoreNormalWindowBoundsNative(hwnd uintptr, savedStyle uintptr, savedRect
 	procSetForegroundWindow.Call(hwnd)
 	updateTaskbarSystemMenu(hwnd, false)
 	return savedRect
+}
+
+func applyNormalWindowStyleNative(hwnd, savedStyle uintptr, keepMinimized bool) {
+	inMiniModeAtomic.Store(false)
+	restoredStyle := (savedStyle &^ (wsPopup | wsMinimize | wsMaximize)) | wsOverlappedWindow | wsVisible
+	if keepMinimized {
+		restoredStyle |= wsMinimize
+	}
+	procSetWindowLongPtrW.Call(hwnd, gwlStyle, restoredStyle)
 }
 
 // --- Windows Taskbar Jump List COM Registration ("Minimieren" & "Wiederherstellen" in Taskbar Icon Context Menu) ---
@@ -1120,7 +1096,7 @@ func showWindowSystemMenuNative(hwnd uintptr, app *App) {
 	command, _, _ := procTrackPopupMenuEx.Call(menu, tpmReturnCmd|tpmNoNotify|tpmRightButton, uintptr(point.X), uintptr(point.Y), hwnd, 0)
 	if command == scMinimize && app != nil {
 		// An explicit menu choice has the same meaning as the '_' titlebar button.
-		// Taskbar clicks still use the existing native minimize-command cycle.
+		// Taskbar clicks use the native minimize-command sequence.
 		go app.requestWindowMode(WindowModeTaskbar)
 	} else if command != 0 {
 		procPostMessageW.Call(hwnd, wmSysCommand, command, 0)

@@ -5,13 +5,16 @@ import (
 	"time"
 )
 
-func TestWindowModeCycle(t *testing.T) {
-	mode := WindowModeTaskbar
-	for _, want := range []WindowMode{WindowModeWindow, WindowModeMini, WindowModeTaskbar, WindowModeWindow, WindowModeMini, WindowModeTaskbar} {
-		mode = nextWindowMode(mode)
-		if mode != want {
-			t.Fatalf("next mode = %q, want %q", mode, want)
+func TestTaskbarClicksAlternateMiniAndTaskbarWithNormalWindowBetween(t *testing.T) {
+	a := &App{}
+	mode := WindowModeWindow
+	for _, want := range []WindowMode{WindowModeMini, WindowModeWindow, WindowModeTaskbar, WindowModeWindow, WindowModeMini, WindowModeWindow} {
+		next, focusOnly := a.nativeMinimizeTarget(mode, true)
+		if next != want || focusOnly {
+			t.Fatalf("taskbar click from %q = %q, focus only %v; want %q", mode, next, focusOnly, want)
 		}
+		mode = next
+		a.storeNativeWindowMode(mode)
 	}
 }
 
@@ -25,6 +28,36 @@ func TestValidWindowMode(t *testing.T) {
 		if validWindowMode(mode) {
 			t.Errorf("%q must be invalid", mode)
 		}
+	}
+}
+
+func TestMiniTransitionMovesAndResizesInBothDirections(t *testing.T) {
+	full := winRect{Left: -1600, Top: -100, Right: -400, Bottom: 700}
+	mini := winRect{Left: 120, Top: 620, Right: 440, Bottom: 700}
+	midpoint := winRect{Left: -740, Top: 260, Right: 20, Bottom: 700}
+	for _, direction := range []struct {
+		name     string
+		from, to winRect
+	}{
+		{"shrink", full, mini},
+		{"expand", mini, full},
+	} {
+		t.Run(direction.name, func(t *testing.T) {
+			for _, step := range []struct {
+				progress float64
+				want     winRect
+			}{
+				{-0.1, direction.from},
+				{0, direction.from},
+				{0.5, midpoint},
+				{1, direction.to},
+				{1.1, direction.to},
+			} {
+				if got := interpolateWindowRect(direction.from, direction.to, step.progress); got != step.want {
+					t.Fatalf("bounds at %.1f = %+v, want %+v", step.progress, got, step.want)
+				}
+			}
+		})
 	}
 }
 
@@ -86,27 +119,94 @@ func TestWindowModeDirectChoiceIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestLateMiniSnapDoesNotChangeNewerMode(t *testing.T) {
+func TestMiniSnapRequiresProximityToBothEdges(t *testing.T) {
+	monitor := desktopMonitor{DeviceName: "secondary", WorkArea: winRect{Left: -1600, Top: -90, Right: 0, Bottom: 800}, DPI: 144}
+	for _, tc := range []struct {
+		name       string
+		left, top  int32
+		wantCorner string
+	}{
+		{"near top left", -1560, -50, "top-left"},
+		{"near bottom right", -499, 663, "bottom-right"},
+		{"top edge only", -740, -85, ""},
+		{"left edge only", -1597, 400, ""},
+		{"center", -810, 250, ""},
+		{"outside scaled corner threshold", -1550, -50, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, x, y, name, corner := findMagneticSnapCorner([]desktopMonitor{monitor}, tc.left, tc.top, 480, 120)
+			if corner != tc.wantCorner || ok != (tc.wantCorner != "") {
+				t.Fatalf("corner = %q, want %q", corner, tc.wantCorner)
+			}
+			if ok {
+				wantX, wantY := int32(-1600), int32(-90)
+				if tc.wantCorner == "bottom-right" {
+					wantX, wantY = -480, 680
+				}
+				if name != monitor.DeviceName || x != wantX || y != wantY {
+					t.Fatalf("snap = %q (%d,%d), want %q (%d,%d)", name, x, y, monitor.DeviceName, wantX, wantY)
+				}
+			}
+		})
+	}
+}
+
+func TestMiniWindowFreePositionSurvivesResizeAndSettingsReload(t *testing.T) {
+	a := testApp(t)
+	a.windowMode = WindowModeMini
+	monitor, _ := resolveMonitorOrPrimary("")
+	work := monitor.WorkArea
+	drop := winRect{Left: work.Left + 150, Top: work.Top + 210, Right: work.Left + 470, Bottom: work.Top + 268}
+	a.onMiniWindowMoved(freeMiniWindowPlacement(drop, monitor), a.modeRevision.Load())
+	if a.settingsSaveErr != nil {
+		t.Fatal(a.settingsSaveErr)
+	}
+	reloaded := &App{settingsPath: a.settingsPath, demoDBPath: a.demoDBPath}
+	if err := reloaded.loadOrInitSettingsLocked(); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := reloaded.miniPlacementLocked().bounds(work, 320, 86)
+	want := drop
+	want.Bottom = want.Top + 86
+	if got != want {
+		t.Fatalf("resized free window = %+v, want %+v", got, want)
+	}
+}
+
+func TestMiniWindowResizesAtItsCornerOrFitsIntoSmallerWorkArea(t *testing.T) {
+	work := winRect{Left: -900, Top: -50, Right: -100, Bottom: 550}
+	docked, _ := (miniWindowPlacement{corner: "bottom-right"}).bounds(work, 320, 86)
+	if want := (winRect{Left: -420, Top: 464, Right: -100, Bottom: 550}); docked != want {
+		t.Fatalf("resized docked window = %+v, want %+v", docked, want)
+	}
+	free, _ := (miniWindowPlacement{offset: &winPoint{X: 770, Y: 540}}).bounds(work, 320, 86)
+	if free != docked {
+		t.Fatalf("free window should remain reachable in a smaller work area: %+v", free)
+	}
+}
+
+func TestLateMiniMoveDoesNotChangeNewerModeOrMiniVisit(t *testing.T) {
 	a := &App{windowMode: WindowModeWindow}
 	a.settings.DockCorner = "bottom-left"
-	a.onMiniWindowSnapped("removed-monitor", "top-right")
+	stale := miniWindowPlacement{monitor: "removed-monitor", corner: "top-right"}
+	a.onMiniWindowMoved(stale, a.modeRevision.Load())
+	a.windowMode = WindowModeMini
+	a.storeNativeWindowMode(WindowModeMini)
+	a.onMiniWindowMoved(stale, 0)
 	if a.settings.DockCorner != "bottom-left" || a.settings.DockMonitor != "" {
 		t.Fatal("stale mini callback changed newer mode preferences")
 	}
 }
 
 func TestNativeMinimizeFocusesBeforeChangingGeometry(t *testing.T) {
+	a := &App{}
 	for _, mode := range []WindowMode{WindowModeWindow, WindowModeMini} {
-		target, focus := nativeMinimizeTarget(mode, false)
+		target, focus := a.nativeMinimizeTarget(mode, false)
 		if target != mode || !focus {
 			t.Fatalf("background %s should only focus: %s %v", mode, target, focus)
 		}
-		target, focus = nativeMinimizeTarget(mode, true)
-		if target != nextWindowMode(mode) || focus {
-			t.Fatalf("foreground %s should advance: %s %v", mode, target, focus)
-		}
 	}
-	target, focus := nativeMinimizeTarget(WindowModeTaskbar, false)
+	target, focus := a.nativeMinimizeTarget(WindowModeTaskbar, false)
 	if target != WindowModeWindow || focus {
 		t.Fatal("taskbar should restore the foreground normal window")
 	}

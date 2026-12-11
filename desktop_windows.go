@@ -23,6 +23,8 @@ type desktopState struct {
 	modeMu                sync.Mutex
 	nativeMode            atomic.Uint32
 	modeRevision          atomic.Uint64
+	nextMinimizeToTaskbar atomic.Bool
+	miniOffset            *winPoint
 	lastVisibleMonitor    string
 	lastMiniItemCount     int
 	savedStyle            uintptr
@@ -136,19 +138,21 @@ func (a *App) onDisplayChange() {
 	a.mu.Lock()
 	mode := a.currentWindowModeLocked()
 	hwnd := a.ensureWindowHandleLocked()
-	monitor, corner, count := a.lastVisibleMonitor, a.settings.DockCorner, a.lastMiniItemCount
+	mini, count := a.miniPlacementLocked(), a.lastMiniItemCount
 	style := a.savedStyle
 	a.mu.Unlock()
 	if mode == WindowModeTaskbar || hwnd == 0 {
 		return
 	}
-	mon, _ := resolveMonitorOrPrimary(monitor)
 	// Win32 may wait for the HWND thread, which needs mu to process WM_CLOSE.
 	if mode == WindowModeMini {
+		if isDraggingMini.Load() {
+			return
+		}
 		w, h := computeMiniLogicalSize(count)
-		monitor, corner = applyMiniWindowBoundsNative(hwnd, mon.DeviceName, corner, w, h, false)
+		mini = applyMiniWindowBoundsNative(hwnd, mini, w, h, false, false)
 		a.mu.Lock()
-		a.settings.DockMonitor, a.settings.DockCorner = monitor, corner
+		a.storeMiniPlacementLocked(mini)
 		a.mu.Unlock()
 	} else if rect, ok := getWindowRectNative(hwnd); ok {
 		if _, valid := isRectOnAnyMonitor(rect); !valid {
@@ -160,34 +164,39 @@ func (a *App) onDisplayChange() {
 	}
 }
 
-func (a *App) onMiniWindowSnapped(monitorName string, corner string) {
+func (a *App) miniPlacementLocked() miniWindowPlacement {
+	return miniWindowPlacement{monitor: a.settings.DockMonitor, corner: a.settings.DockCorner, offset: a.miniOffset}
+}
+
+func (a *App) storeMiniPlacementLocked(placement miniWindowPlacement) {
+	a.settings.DockMonitor, a.settings.DockCorner = placement.monitor, placement.corner
+	a.miniOffset = placement.offset
+}
+
+func (a *App) onMiniWindowMoved(placement miniWindowPlacement, revision uint64) {
 	a.modeMu.Lock()
 	defer a.modeMu.Unlock()
 	a.mu.Lock()
-	if a.currentWindowModeLocked() != WindowModeMini {
+	if a.currentWindowModeLocked() != WindowModeMini || a.modeRevision.Load() != revision || isDraggingMini.Load() {
 		a.mu.Unlock()
 		return
 	}
 	hwnd, count := a.hwnd, a.lastMiniItemCount
 	a.mu.Unlock()
 	width, height := computeMiniLogicalSize(count)
-	monitorName, corner = applyMiniWindowBoundsNative(hwnd, monitorName, corner, width, height, true)
+	placement = applyMiniWindowBoundsNative(hwnd, placement, width, height, false, false)
 	a.mu.Lock()
-	a.settings.DockMonitor = monitorName
-	a.settings.DockCorner = corner
+	a.storeMiniPlacementLocked(placement)
 	_ = a.saveSettingsLocked()
 	ctx := a.ctx
 	a.mu.Unlock()
 
-	if ctx != nil {
-		runtime.EventsEmit(ctx, "window:cornerChanged", corner)
+	if ctx != nil && placement.corner != "" {
+		runtime.EventsEmit(ctx, "window:cornerChanged", placement.corner)
 	}
 }
 
 // System commands request the same frontend flush as direct mode choices.
-// There is no gesture recognizer or timing heuristic: Windows activates a
-// background window, and its next minimize command advances window -> mini ->
-// taskbar. The iconic restore command always requests the normal window.
 func (a *App) requestWindowMode(mode WindowMode) {
 	a.mu.Lock()
 	ctx, ready := a.ctx, a.editorReady
@@ -253,23 +262,23 @@ func computeMiniLogicalSize(itemCount int) (int, int) {
 	return logicalW, logicalH
 }
 
-// UpdateMiniModeHeight adjusts the compact window height (up to 4 items) while staying docked in the current corner.
+// UpdateMiniModeHeight resizes the compact window in its saved position.
 func (a *App) UpdateMiniModeHeight(itemCount int) error {
 	a.modeMu.Lock()
 	defer a.modeMu.Unlock()
 	a.mu.Lock()
 	a.lastMiniItemCount = itemCount
-	if a.currentWindowModeLocked() != WindowModeMini {
+	if a.currentWindowModeLocked() != WindowModeMini || isDraggingMini.Load() {
 		a.mu.Unlock()
 		return nil
 	}
 	hwnd := a.ensureWindowHandleLocked()
-	monitor, corner := a.settings.DockMonitor, a.settings.DockCorner
+	mini := a.miniPlacementLocked()
 	a.mu.Unlock()
 	logicalW, logicalH := computeMiniLogicalSize(itemCount)
-	monitor, corner = applyMiniWindowBoundsNative(hwnd, monitor, corner, logicalW, logicalH, false)
+	mini = applyMiniWindowBoundsNative(hwnd, mini, logicalW, logicalH, false, false)
 	a.mu.Lock()
-	a.settings.DockMonitor, a.settings.DockCorner = monitor, corner
+	a.storeMiniPlacementLocked(mini)
 	a.mu.Unlock()
 	return nil
 }

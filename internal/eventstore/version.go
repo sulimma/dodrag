@@ -45,13 +45,14 @@ func (e *CompatibilityError) Error() string {
 
 func (e *CompatibilityError) Unwrap() error { return e.Err }
 
-var appVersionPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
+var appVersionPattern = regexp.MustCompile(`^((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))(?:rc(?:[1-9][0-9]*)?)?$`)
 
 func normalizeAppVersion(value string) (string, error) {
-	value = strings.TrimSuffix(strings.TrimSpace(value), "rc")
-	if !appVersionPattern.MatchString(value) {
+	match := appVersionPattern.FindStringSubmatch(strings.TrimSpace(value))
+	if match == nil {
 		return "", fmt.Errorf("invalid app version: %q", value)
 	}
+	value = match[1]
 	for _, part := range strings.Split(value, ".") {
 		if _, err := strconv.ParseUint(part, 10, 64); err != nil {
 			return "", fmt.Errorf("invalid app version: %q", value)

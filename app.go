@@ -70,6 +70,7 @@ type persistedSettings struct {
 	Autostart           bool            `json:"autostart"`
 	DockMonitor         string          `json:"dockMonitor"`
 	DockCorner          string          `json:"dockCorner"`
+	MiniOffset          *winPoint       `json:"miniOffset,omitempty"`
 	UILanguage          string          `json:"uiLanguage"`
 }
 
@@ -190,6 +191,7 @@ func (a *App) loadOrInitSettingsLocked() (err error) {
 			}
 		}
 		loaded.DockMonitor, loaded.DockCorner = desktopDockPlacement(loaded.DockMonitor, loaded.DockCorner)
+		a.miniOffset = loaded.MiniOffset
 		if !validDefaultDuration(loaded.DefaultDuration, loaded.DefaultDurationUnit) {
 			loaded.DefaultDuration, loaded.DefaultDurationUnit = 1, "days"
 		}
@@ -217,6 +219,7 @@ func (a *App) loadOrInitSettingsLocked() (err error) {
 	// Only a missing file is first start; unreadable or invalid originals stay untouched.
 	language := a.initialUILanguage()
 	defaultMonitor, defaultCorner := desktopDockPlacement("", "")
+	a.miniOffset = nil
 	a.settings = AppSettings{
 		KnownDatabases: []DatabaseEntry{
 			{
@@ -254,6 +257,7 @@ func (a *App) saveSettingsLocked() (err error) {
 		Autostart:           a.settings.Autostart,
 		DockMonitor:         a.settings.DockMonitor,
 		DockCorner:          a.settings.DockCorner,
+		MiniOffset:          a.miniOffset,
 		UILanguage:          a.settings.UILanguage,
 		DefaultDuration:     a.settings.DefaultDuration,
 		DefaultDurationUnit: a.settings.DefaultDurationUnit,

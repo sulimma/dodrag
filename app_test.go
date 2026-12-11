@@ -346,7 +346,8 @@ func TestSettingsLoadPreservesInvalidOriginal(t *testing.T) {
 			if _, err := a.GetSettings(); err == nil {
 				t.Fatal("load failure not exposed")
 			}
-			a.onMiniWindowSnapped("PRIMARY", "top-right")
+			a.windowMode = WindowModeMini
+			a.onMiniWindowMoved(miniWindowPlacement{monitor: "PRIMARY", corner: "top-right"}, a.modeRevision.Load())
 			if _, err := a.CreateDatabase("", "blocked", false); err == nil {
 				t.Fatal("created database after load failure")
 			}
@@ -403,7 +404,7 @@ func TestDockSaveFailureIsVisible(t *testing.T) {
 	a := testApp(t)
 	a.windowMode = WindowModeMini
 	a.settingsPath = filepath.Join(a.appDir, "missing", "settings.json")
-	a.onMiniWindowSnapped("PRIMARY", "top-right")
+	a.onMiniWindowMoved(miniWindowPlacement{monitor: "PRIMARY", corner: "top-right"}, a.modeRevision.Load())
 	if _, err := a.GetSettings(); err == nil {
 		t.Fatal("dock save failure not exposed")
 	}

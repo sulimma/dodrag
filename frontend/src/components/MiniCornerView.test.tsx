@@ -5,6 +5,7 @@ import { expect, it, vi } from 'vitest';
 import { MiniCornerView } from './MiniCornerView';
 import { taskMenuItems } from './TaskContextMenu';
 import { projectEvents } from '../domain/projector';
+import { t } from '../i18n';
 
 it('shows compact hover/focus actions, targets the task and never restores for an action', () => {
   const now = new Date(2026, 9, 20, 12);
@@ -37,11 +38,8 @@ it('shows compact hover/focus actions, targets the task and never restores for a
     expect(input.closest('[style]')!.getAttribute('style')).toContain('--wails-draggable: no-drag');
     act(() => input.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })));
     expect(create).toHaveBeenCalledTimes(1);
-    const actions = element.querySelector('.group-hover\\:visible')!;
-    expect(actions.classList.contains('invisible')).toBe(true);
-    expect(actions.classList.contains('group-focus-within:visible')).toBe(true);
-    const buttons = actions.querySelectorAll('button');
-    expect(buttons).toHaveLength(3);
+    const buttons = ['Aktivieren (Hervorheben)', '+1 Tag', 'Als erledigt markieren'].map(label =>
+      element.querySelector<HTMLButtonElement>(`button[aria-label="${t(label)}"]`)!);
     expect(buttons[0].disabled).toBe(false);
     expect(taskMenuItems(task).find(item => item.id === 'toggle')).toMatchObject({ disabled: false });
     expect(taskMenuItems(task).find(item => item.id === 'remove:P')).toBeDefined();

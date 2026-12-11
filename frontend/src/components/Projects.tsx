@@ -63,10 +63,11 @@ function Chip({ project, taskId, insertion, taskInputRef }: {
     className="shrink-0 rounded border px-1.5 py-px font-mono text-[11px] font-semibold leading-tight cursor-grab focus-visible:outline-dashed focus-visible:outline-1 focus-visible:outline-offset-1">{code}</button>;
 }
 
-export function ProjectLabels({ taskId }: { taskId: string }) {
+export function ProjectLabels({ taskId, compact = false }: { taskId: string; compact?: boolean }) {
   const ctx = useContext(ProjectContext);
   if (!ctx?.members.get(taskId)?.size) return null;
-  return <span className="inline-flex max-w-full items-center gap-1 overflow-x-auto align-middle">
+  // Compact rows truncate the title before clipping their project strip.
+  return <span className={`inline-flex items-center gap-1 overflow-x-auto align-middle ${compact ? 'max-w-[50%] shrink-0' : 'max-w-full'}`}>
     {[...ctx.members.get(taskId)!].map(id => {
       const project = ctx.projects.get(id);
       return project && <Chip key={id} project={project} taskId={taskId}/>;

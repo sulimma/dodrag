@@ -4,6 +4,7 @@ import React, { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { App } from './App';
+import { allowWindowPaint } from './hooks/useWindowPresentation';
 import { AppSettings } from './bridge/eventBridge';
 import { StoredEvent } from './domain/types';
 import { projectEvents, toDateKey } from './domain/projector';
@@ -167,6 +168,35 @@ it('keeps the current view when a native mode change is rejected', async () => {
   expect(element.querySelector('main')).not.toBeNull();
   expect(element.querySelector('[data-mini-task-id]')).toBeNull();
   expect(element.querySelector('[data-app-title-bar]')).not.toBeNull();
+});
+
+it.each(['bridge reply', 'native event'])('keeps the compact view visible until restoration and paint complete via %s', async confirmation => {
+  const events = new Map<string, (...args: any[]) => void>();
+  window.runtime = { EventsOn: (name, callback) => { events.set(name, callback); return () => events.delete(name); } };
+  vi.mocked(api.GetWindowMode).mockResolvedValueOnce('mini');
+  const native = deferred<'window'>();
+  vi.mocked(api.SetWindowMode).mockReturnValueOnce(native.promise);
+  await mount();
+
+  await act(async () => click(button('Alpha')));
+  expect(api.SetWindowMode).toHaveBeenCalledWith('window');
+  expect(element.querySelector('[data-mini-task-id="26-101"]')).not.toBeNull();
+  expect(element.querySelector('main')?.closest('[inert]')).not.toBeNull();
+
+  const paint = deferred<void>();
+  vi.mocked(allowWindowPaint).mockReturnValueOnce(paint.promise);
+  await act(async () => {
+    if (confirmation === 'native event') events.get('window:mode-changed')!('window', 1);
+    else native.resolve('window');
+  });
+  expect(element.querySelector('[data-mini-task-id="26-101"]')).not.toBeNull();
+  expect(element.querySelector('main')?.closest('[inert]')).not.toBeNull();
+
+  await act(async () => paint.resolve());
+  expect(element.querySelector('[data-mini-task-id]')).toBeNull();
+  expect(element.querySelector('main')?.closest('[inert]')).toBeNull();
+  expect(element.querySelector('[data-task-detail-panel] header')?.textContent).toContain('Alpha');
+  await act(async () => native.resolve('window'));
 });
 
 it('ignores a queued native request if its starting mode is stale', async () => {
