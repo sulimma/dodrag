@@ -21,10 +21,13 @@ export const ProjectContext = createContext<{
   remove(taskId: string, projectId: string): void;
 } | null>(null);
 
-function Chip({ project, taskId, insertion }: {
+function Chip({ project, taskId, insertion, taskInputRef }: {
   project: Project; taskId?: string; insertion?: 'before' | 'after';
+  taskInputRef?: React.RefObject<HTMLInputElement>;
 }) {
   const actions = useContext(ProjectContext)!;
+  // Preserve the toolbar caret through both the browser's focus action and the click handler.
+  const taskInputHasFocus = () => document.activeElement === taskInputRef?.current;
   const selected = taskId
     ? actions.selectedLabels.some(label => label.taskId === taskId && label.projectId === project.projectId)
     : actions.selectedIds.includes(project.projectId);
@@ -43,7 +46,13 @@ function Chip({ project, taskId, insertion }: {
       e.stopPropagation();
       e.dataTransfer.setData('application/x-dodrag-project', projectId);
       if (taskId) e.dataTransfer.setData('application/x-dodrag-member', taskId);
-    }} onClick={e => { e.stopPropagation(); e.currentTarget.focus(); if (e.detail < 2) actions.select(projectId, e, taskId); }}
+    }}
+    onMouseDown={e => { if (e.button === 0 && taskInputHasFocus()) e.preventDefault(); }}
+    onClick={e => {
+      e.stopPropagation();
+      if (!taskInputHasFocus()) e.currentTarget.focus();
+      if (e.detail < 2) actions.select(projectId, e, taskId);
+    }}
     onDoubleClick={e => { e.stopPropagation(); actions.details(projectId); }}
     onFocus={e => e.stopPropagation()}
     onContextMenu={e => { e.preventDefault(); e.stopPropagation(); actions.menu(projectId, e); }}
@@ -65,10 +74,11 @@ export function ProjectLabels({ taskId }: { taskId: string }) {
   </span>;
 }
 
-export function ProjectList({ projects, clear, create, enabled, onTaskDrop, reorder }: {
+export function ProjectList({ projects, clear, create, enabled, onTaskDrop, reorder, taskInputRef }: {
   projects: Project[]; reorder(id: string, before: string | null): void; clear(): void;
   create(code: string): Promise<boolean>; enabled: boolean;
   onTaskDrop(projectId: string): void;
+  taskInputRef: React.RefObject<HTMLInputElement>;
 }) {
   const [insertion, setInsertion] = useState<string | null | undefined>();
   const findBefore = (e: React.DragEvent<HTMLElement>) => {
@@ -96,7 +106,7 @@ export function ProjectList({ projects, clear, create, enabled, onTaskDrop, reor
       try { if (await create(code)) { setAdding(false); setCode(''); } } finally { busy.current = false; }
     }}><input autoFocus required pattern="[A-Z0-9]{2,8}" maxLength={8} aria-label={t('Projektkürzel')} placeholder={t('Projektkürzel')} value={code}
       className="w-20 border rounded px-1 text-xs" onChange={e => setCode(e.target.value.toUpperCase())} /><button type="submit" aria-label={t('Projekt anlegen')}><Check size={14}/></button></form>}
-    {projects.map((project, i) => <Chip key={project.projectId} project={project}
+    {projects.map((project, i) => <Chip key={project.projectId} project={project} taskInputRef={taskInputRef}
       insertion={insertion === project.projectId ? 'before' : insertion === null && i === projects.length - 1 ? 'after' : undefined}/>)}
   </section>;
 }

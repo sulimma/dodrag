@@ -157,6 +157,65 @@ it('filters completed tasks and counts matches against the complete completed co
   await key(omni(), 'Escape'); expect(completed.textContent).toContain('Erledigte Tasks (1)');
 });
 
+function addProjects(...codes: string[]) {
+  for (const code of codes) {
+    history.push({ seq: history.length + 1, id: code, timestamp: date, undone: false, type: 'PROJECT_SAVED',
+      payload: { projectId: code, code, color: '#2277aa', summary: '', description: '' } });
+  }
+}
+function clickProject(code: string, modifiers: MouseEventInit = {}) {
+  const button = host.querySelector<HTMLButtonElement>(`[data-project-list] [data-project-drag="${code}"]`)!;
+  const event = { bubbles: true, cancelable: true, detail: 1, ...modifiers };
+  act(() => {
+    // jsdom does not apply the browser's default focus action for a synthetic mousedown.
+    if (button.dispatchEvent(new MouseEvent('mousedown', event))) button.focus();
+    button.dispatchEvent(new MouseEvent('click', event));
+  });
+}
+
+it('keeps the title and its selection focused while choosing projects for task creation', async () => {
+  addProjects('IT', 'PR');
+  await mountSearch();
+  act(() => omni().focus());
+  type(omni(), 'Draft task');
+  act(() => omni().setSelectionRange(6, 10));
+
+  clickProject('IT');
+  expect(document.activeElement).toBe(omni());
+  clickProject('PR', { ctrlKey: true });
+  expect(document.activeElement).toBe(omni());
+  expect(omni().selectionStart).toBe(6);
+  expect(omni().selectionEnd).toBe(10);
+
+  type(omni(), 'Draft report');
+  await submit();
+  expect(vi.mocked(api.AppendBatch).mock.calls[0]?.[0]).toMatchObject([
+    { type: 'TASK_CREATED', payload: { title: 'Draft report' } },
+    { type: 'PROJECT_MEMBER_SET', payload: { projectId: 'IT', assigned: true } },
+    { type: 'PROJECT_MEMBER_SET', payload: { projectId: 'PR', assigned: true } },
+  ]);
+});
+
+it('keeps the search focused while adding a project filter and changing the query', async () => {
+  addProjects('IT');
+  history.push({ seq: history.length + 1, id: 'alpha-it', timestamp: date, undone: false, type: 'PROJECT_MEMBER_SET',
+    payload: { taskId, projectId: 'IT', assigned: true } });
+  await mountSearch();
+  await ctrlF(list());
+  type(omni(), 'a');
+  expect(list().querySelectorAll('[data-source-task-id]')).toHaveLength(2);
+
+  clickProject('IT');
+  expect(document.activeElement).toBe(omni());
+  expect(omni().value).toBe('a');
+  expect(list().querySelector(`[data-source-task-id="${taskId}"]`)).not.toBeNull();
+  expect(list().querySelector('[data-source-task-id="26-102"]')).toBeNull();
+
+  type(omni(), 'beta');
+  expect(list().querySelector('[data-source-task-id]')).toBeNull();
+  expect(api.AppendBatch).not.toHaveBeenCalled();
+});
+
 it('clears the query even when creation normalizes an overlong title', async () => {
   await mountSearch(); type(omni(), 'x'.repeat(2001)); await submit();
   expect(api.AppendBatch).toHaveBeenCalledTimes(1); expect(omni().value).toBe('');

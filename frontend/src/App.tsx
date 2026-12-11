@@ -621,7 +621,7 @@ export function App() {
     finally { nativeDetailMenus.current--; }
   };
   const projectList = <ProjectList clear={projects.clearProjects} enabled={snapshotReady} reorder={projects.reorder}
-    projects={projects.orderedIds.map(id => projects.projects.get(id)!)}
+    projects={projects.orderedIds.map(id => projects.projects.get(id)!)} taskInputRef={mainInputRef}
     create={async code => { const id = await projects.create(code); if (id) { retainTask(null); mainSelection.reset(); setProjectDetailId(id); } return !!id; }}
     onTaskDrop={id => {
       const origin = dragIdentity.current;
