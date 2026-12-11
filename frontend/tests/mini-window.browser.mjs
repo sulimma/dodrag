@@ -28,7 +28,8 @@ try {
     const settings = { databaseReady: true, activeDatabasePath: 'fixture.db', autostart: false, uiLanguage: 'de',
       knownDatabases: [{ name: 'Fixture', path: 'fixture.db', exists: true, isDemo: false }] };
     const subscribers = new Map();
-    window.runtime = { EventsOn(name, callback) {
+    window.requestPaint = () => subscribers.get('window:restore-paint')('window:restore-painted:test', 1280, 780);
+    window.runtime = { EventsEmit(name) { window.paintConfirmation = name; }, EventsOn(name, callback) {
       subscribers.set(name, callback);
       return () => subscribers.delete(name);
     } };
@@ -70,26 +71,38 @@ try {
   await action.waitFor({ state: 'visible' });
   console.log('PASS: idle labels fit, titles reclaim space, and mouse or keyboard focus reveals actions');
 
-  const miniWidth = await row.evaluate(element => element.getBoundingClientRect().width);
+  const sidebar = page.getByRole('complementary', { name: 'Wiedervorlage', includeHidden: true });
   const main = page.locator('main');
   const mainVisible = () => main.evaluate(element => element.checkVisibility({ opacityProperty: true, visibilityProperty: true }));
   await title.click();
   await page.waitForFunction(() => typeof window.finishRestore === 'function');
-  for (const viewport of [{ width: 420, height: 210 }, { width: 720, height: 430 }, { width: 1280, height: 780 }]) {
-    await page.setViewportSize(viewport);
-    assert.equal(await row.evaluate(element => element.getBoundingClientRect().width), miniWidth);
-    assert.equal(await mainVisible(), false);
-  }
+  assert.ok(await row.isVisible());
+  assert.equal(await mainVisible(), false, 'the compact window never presents the destination layout before it is covered');
+  await page.evaluate(() => window.requestPaint());
+  await page.setViewportSize({ width: 720, height: 430 });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.evaluate(() => window.paintConfirmation), undefined, 'an intermediate WebView size cannot start the compositor animation');
+  assert.ok(await row.isVisible());
+  assert.equal(await mainVisible(), false, 'the destination layout is prepared only at its final size');
+  await page.setViewportSize({ width: 1280, height: 780 });
+  await page.waitForFunction(() => window.paintConfirmation === 'window:restore-painted:test');
+  assert.equal(await row.count(), 0);
+  assert.equal(await mainVisible(), true);
+  await page.mouse.move(0, 0);
+  const pixelsBefore = await page.screenshot();
+  const before = await Promise.all([main.boundingBox(), sidebar.boundingBox()]);
   await page.evaluate(() => window.finishRestore());
   await page.waitForFunction(() => document.querySelector('main').checkVisibility({ opacityProperty: true, visibilityProperty: true }));
   await row.waitFor({ state: 'detached' });
-  const sidebar = page.getByRole('complementary', { name: 'Wiedervorlage' });
+  await page.waitForFunction(() => !document.querySelector('main').closest('[inert]'));
   const listBounds = await main.boundingBox();
   const sidebarBounds = await sidebar.boundingBox();
+  assert.deepEqual([listBounds, sidebarBounds], before);
+  assert.ok(pixelsBefore.equals(await page.screenshot()), 'the final animated frame matches the interactive window');
   assert.ok(listBounds.width > 0 && listBounds.x + listBounds.width <= sidebarBounds.x + 1);
   assert.ok((await page.locator('[data-task-detail-panel] header').innerText()).includes('SSD-Bauform'));
   assert.deepEqual(errors, []);
-  console.log('PASS: compact layout holds through resize, then list, details and sidebar appear together');
+  console.log('PASS: delayed WebView resize gates the compositor animation and handoff preserves the final pixels');
 } finally {
   await browser?.close();
   await server.close();

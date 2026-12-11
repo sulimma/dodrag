@@ -435,7 +435,7 @@ it('rechecks automatic guards after the paint opportunity', async () => {
   window.runtime = { EventsOn: (name, callback) => { events.set(name, callback); return () => events.delete(name); } };
   await act(async () => root.render(<App />));
   let release!: () => void;
-  vi.mocked(allowWindowPaint).mockReturnValueOnce(new Promise(resolve => { release = resolve; }));
+  vi.mocked(allowWindowPaint).mockReturnValueOnce(new Promise(resolve => { release = () => resolve(true); }));
   await act(async () => events.get('window:mode-requested')!('mini', true, 'window'));
   await key(document.body, 'F1');
   await act(async () => release());

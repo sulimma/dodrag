@@ -9,7 +9,7 @@
 
 ## Datenformat und Versionierung
 - Die Mindest-App-Version für das geschriebene Datenformat wird im Code in `internal/eventstore/version.go` (`MinimumAppVersion`) gepflegt. Bei Datenformatänderungen erhöhen; bei allen anderen Änderungen unverändert lassen. Der historische Rückfallwert für Dateien ohne Versionsangabe bleibt `0.5.0`.
-- Die App-Version wird ausschließlich beim Push auf dem Server erhöht. Lokale Builds verwenden bis dahin dieselbe Version (aktuell `0.8.2`).
+- Die App-Version wird ausschließlich beim Push auf dem Server erhöht. Lokale Builds verwenden bis dahin die aktuelle Arbeitsversion: `0.8.6rc` (zuletzt veröffentlicht: `v0.8.5`).
 - Beim Versionssprung gilt SemVer `x.y.z`: Bei Änderungen am Datenbankformat `y` erhöhen und `z` auf 0 setzen; bei sonstigen Änderungen `z` erhöhen. `x` wird ausschließlich auf ausdrückliche Entscheidung des Entwicklers geändert. Dies gilt auch für Änderungen am gespeicherten Ereignis-/Payloadformat, nicht nur am SQL-Schema.
 - Der Zusatz `rc` zählt beim Versionsvergleich und bei Datenbank-Mindestversionen nicht mit. Der aktuelle Datenformatstand beginnt mit `0.5.0`; der zugehörige aktuelle Vorab-Build ist `0.5.0rc`.
 - Aus Datenschutzgründen keine automatischen Online-Updateprüfungen. Updatehinweise stammen ausschließlich aus den lokalen Versionsmetadaten bekannter Datenbanken. Erst ein ausdrücklicher Klick öffnet die GitHub-Releases; danach regulär mit Speicherschutz schließen.

@@ -61,6 +61,34 @@ func TestMiniTransitionMovesAndResizesInBothDirections(t *testing.T) {
 	}
 }
 
+func TestNormalRestoreTargetKeepsMaximizedAndFitsNormalBounds(t *testing.T) {
+	// The task bar occupies the top 40 px: workspace and screen coordinates differ.
+	mon := desktopMonitor{DeviceName: "secondary", MonitorArea: winRect{Left: -1920, Top: -1080, Right: 0, Bottom: 0},
+		WorkArea: winRect{Left: -1920, Top: -1040, Right: 0, Bottom: 0}}
+	fitted := winRect{Left: -1500, Top: -900, Right: -700, Bottom: -300}
+	placementFor := func(showCmd uint32) windowPlacement {
+		// Off every real monitor, so the source workspace offset does not apply.
+		return windowPlacement{Length: 44, ShowCmd: showCmd, Flags: 2,
+			RcNormalPosition: winRect{Left: -100000, Top: -100000, Right: -99000, Bottom: -99400}}
+	}
+
+	if normal, target := normalRestoreTarget(fitted, windowPlacement{}, mon); target != fitted || normal.Length != 0 {
+		t.Fatalf("without placement: target %+v, want saved bounds %+v", target, fitted)
+	}
+	normal, target := normalRestoreTarget(fitted, placementFor(swShowMaximized), mon)
+	if target != mon.WorkArea || normal.ShowCmd != swShowMaximized {
+		t.Fatalf("maximized: target %+v show %d, want work area and maximized", target, normal.ShowCmd)
+	}
+	normal, target = normalRestoreTarget(fitted, placementFor(2), mon)
+	want := winRect{Left: -1920, Top: -1040, Right: -920, Bottom: -440}
+	if target != want || normal.ShowCmd != swShowNormal || normal.Flags&2 != 0 {
+		t.Fatalf("normal: target %+v show %d flags %d, want %+v shown normally", target, normal.ShowCmd, normal.Flags, want)
+	}
+	if got := (winRect{Left: want.Left, Top: want.Top - 40, Right: want.Right, Bottom: want.Bottom - 40}); normal.RcNormalPosition != got {
+		t.Fatalf("workspace placement %+v, want %+v", normal.RcNormalPosition, got)
+	}
+}
+
 func TestFitWindowRect(t *testing.T) {
 	work := winRect{Left: -1920, Top: -1080, Right: 0, Bottom: -40}
 	for _, tc := range []struct {

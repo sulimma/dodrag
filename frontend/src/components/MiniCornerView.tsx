@@ -20,7 +20,6 @@ interface MiniCornerViewProps {
   onSelectAndRestore: (taskId: string) => void;
   onRestoreWindow: () => void;
   windowMode?: WindowMode;
-  surfaceSize?: { width: number; height: number };
   onWindowMode?: (mode: WindowMode) => void;
   onResubmitTasks: (id: string, target: QuickResubmitTargetId) => void;
   onCompleteTask: (id: string) => void;
@@ -43,7 +42,6 @@ export function MiniCornerView({
   onSelectAndRestore,
   onRestoreWindow,
   windowMode = 'mini',
-  surfaceSize,
   onWindowMode,
   onResubmitTasks,
   onCompleteTask,
@@ -56,7 +54,7 @@ export function MiniCornerView({
   onCreateTask,
 }: MiniCornerViewProps) {
   return (
-    <div style={surfaceSize} className="h-screen w-screen bg-white border border-slate-300 shadow-lg flex flex-col select-none overflow-hidden">
+    <div className="h-screen w-screen bg-white border border-slate-300 shadow-lg flex flex-col select-none overflow-hidden">
       {/* Ultra-compact draggable title strip (28px) — drag near any corner of any monitor to snap */}
       <div
         data-shortcut-region="0"

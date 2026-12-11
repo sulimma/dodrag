@@ -6,7 +6,7 @@ import { SaveCompletionContext } from './hooks/saveCompletion';
 import { newTaskMemberships, projectProgress } from './domain/projects';
 import { DeleteProjectDialog, ProjectContext, ProjectList, ProjectDetails } from './components/Projects';
 import { useTimeMarkers } from './hooks/useTimeMarkers';
-import { allowWindowPaint, useWindowPresentation } from './hooks/useWindowPresentation';
+import { allowWindowPaint, prepareRestoredSurface, useWindowPresentation } from './hooks/useWindowPresentation';
 import { flushSync } from 'react-dom';
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { eventBridge, type WindowMode } from './bridge/eventBridge';
@@ -70,15 +70,14 @@ export function App() {
   const [showShortcutsModal, setShowShortcutsModal] = useState(false);
   const [helpPage, setHelpPage] = useState<HelpPage>('shortcuts');
   const [windowMode, setWindowMode] = useState<WindowMode>('window');
-  const [miniRestoreSize, setMiniRestoreSize] = useState<{ width: number; height: number } | null>(null);
   const [startupComplete, setStartupComplete] = useState(false);
   useWindowPresentation(startupComplete);
-  const preparingFullWindow = miniRestoreSize !== null && windowMode === 'window';
-  const isMiniMode = windowMode === 'mini' || miniRestoreSize !== null;
+  const isMiniMode = windowMode === 'mini';
   useSearchHighlight(isMiniMode ? '' : newTaskTitle);
   const confirmedMode = useRef<WindowMode | null>(null);
   const modeQueue = useRef<Promise<unknown>>(Promise.resolve());
   const pendingModeReply = useRef<((mode: WindowMode) => void) | null>(null);
+  const restorePaintHandler = useRef<((token: string, width: number, height: number) => void) | null>(null);
   const requestModeRef = useRef<(mode: WindowMode, automatic?: boolean, expectedMode?: WindowMode) => void>(() => {});
   const modeVersion = useRef(0);
   const nativeRevision = useRef(-1);
@@ -319,6 +318,12 @@ export function App() {
       pendingModeReply.current?.(mode);
     });
     const unsubRequest = eventBridge.onWindowModeRequested((mode, automatic, expectedMode) => requestModeRef.current(mode, automatic ?? false, expectedMode));
+    // The native restore preview waits for this reply. Without a pending
+    // mini restore there is nothing to prepare, so release it immediately.
+    const unsubRestorePaint = eventBridge.onRestorePaint((token, width, height) => {
+      if (restorePaintHandler.current) restorePaintHandler.current(token, width, height);
+      else eventBridge.confirmRestorePaint(token, false);
+    });
 
     const unsubCacheWarning = eventBridge.onPreviewCacheWarning(message => pushToast(message, 'warning'));
     // Keep an expiring marker mounted while its editor owns an unsaved draft.
@@ -327,6 +332,7 @@ export function App() {
       current = false;
       unsubMode();
       unsubRequest();
+      unsubRestorePaint();
       unsubCacheWarning();
       clearInterval(interval);
     };
@@ -433,10 +439,9 @@ export function App() {
       activeInlineEditor.current || Boolean(document.activeElement?.closest('[data-description-editor],[data-task-log]')) || database.saves.hasImports() || descriptions.hasDrafts() || projects.hasPending() ||
       Boolean(document.activeElement?.closest('[data-project-details] input, [data-project-list] input'));
   };
-  // Queue native requests and prepare their destination layout. During a live
-  // expansion, keep the compact surface visible while the full layout measures.
+  // The native preview covers compact restores before the destination is committed.
   const requestWindowMode = (mode: WindowMode, automatic = false, expectedMode?: WindowMode, selectTaskId?: string): Promise<boolean> => {
-    let restoringMini = false;
+    let stopRestorePreparation: (() => void) | undefined;
     const operation = modeQueue.current.then(async () => {
       if (expectedMode !== undefined && confirmedMode.current !== expectedMode) return false;
       if (confirmedMode.current === mode && !selectTaskId) return true;
@@ -447,7 +452,7 @@ export function App() {
         if (automatic && mode === 'mini' && automaticBlocked()) return false;
       }
       const version = ++modeVersion.current;
-      restoringMini = mode === 'window' && confirmedMode.current === 'mini';
+      const restoringMini = mode === 'window' && confirmedMode.current === 'mini';
       const before = transitionState.current;
       const rollbackSelection = () => {
         if (!selectTaskId) return;
@@ -455,13 +460,32 @@ export function App() {
         setIsDetailPanelOpen(before.isDetailPanelOpen);
       };
       // Destination task and details are committed with the destination layout.
-      flushSync(() => {
-        if (mode === 'mini' && confirmedMode.current !== 'mini') miniSelection.reset();
-        if (selectTaskId) { before.mainSelection.setSelectedTaskId(selectTaskId); setIsDetailPanelOpen(true); }
-        if (restoringMini) setMiniRestoreSize({ width: window.innerWidth, height: window.innerHeight });
-        setWindowMode(mode);
-      });
-      if (!restoringMini) await allowWindowPaint();
+      let prepared = false;
+      const prepare = () => {
+        if (prepared) return;
+        prepared = true;
+        flushSync(() => {
+          if (mode === 'mini' && confirmedMode.current !== 'mini') miniSelection.reset();
+          if (selectTaskId) { before.mainSelection.setSelectedTaskId(selectTaskId); setIsDetailPanelOpen(true); }
+          setWindowMode(mode);
+        });
+      };
+      if (restoringMini) {
+        // Keep the compact DOM intact until Windows has covered it and resized the WebView.
+        let cancelSurface: (() => void) | undefined;
+        const handler = (token: string, width: number, height: number) => {
+          cancelSurface?.();
+          cancelSurface = prepareRestoredSurface(token, width, height, () => { if (modeVersion.current === version) prepare(); });
+        };
+        restorePaintHandler.current = handler;
+        stopRestorePreparation = () => {
+          if (restorePaintHandler.current === handler) restorePaintHandler.current = null;
+          cancelSurface?.();
+        };
+      } else {
+        prepare();
+        await allowWindowPaint();
+      }
       // A native event or new editor may supersede this request while preparing
       // the destination surface.
       if (modeVersion.current !== version) {
@@ -481,13 +505,13 @@ export function App() {
         if (modeVersion.current === version) flushSync(() => { rollbackSelection(); setWindowMode(confirmedMode.current ?? 'window'); });
         throw error;
       } finally { pendingModeReply.current = null; }
+      // Without a preview (animations off, no reply) the layout is committed here.
+      // Go announces its own transition via window:mode-changed, which advances
+      // modeVersion before this reply; a confirmed target mode still belongs here.
+      if (restoringMini && confirmed === mode && (modeVersion.current === version || confirmedMode.current === mode)) prepare();
       if (modeVersion.current === version) {
         confirmedMode.current = confirmed;
         flushSync(() => { if (confirmed !== mode) rollbackSelection(); setWindowMode(confirmed); });
-      }
-      if (restoringMini && confirmedMode.current === 'window') {
-        // The native reply can arrive before WebView2 paints its resized viewport.
-        await allowWindowPaint();
       }
       if (confirmedMode.current !== mode) { flushSync(rollbackSelection); return false; }
       if (selectTaskId) before.mainSelection.clearEdgeSelection();
@@ -501,7 +525,7 @@ export function App() {
       pushToast(errorText(t('Fenster wiederherstellen'), error), 'warning');
       return false;
     }).finally(() => {
-      if (restoringMini) flushSync(() => setMiniRestoreSize(null));
+      stopRestorePreparation?.();
     });
     modeQueue.current = operation;
     return operation;
@@ -568,7 +592,6 @@ export function App() {
           onSelectAndRestore={(taskId) => { void handleRestoreFromMiniMode(taskId); }}
           onRestoreWindow={() => { void handleRestoreFromMiniMode(); }}
           windowMode="mini"
-          surfaceSize={miniRestoreSize ?? undefined}
           onWindowMode={mode => { void requestWindowMode(mode); }}
           onResubmitTasks={actions.handleResubmitTasks}
           onCompleteTask={actions.handleCompleteTask}
@@ -656,8 +679,8 @@ export function App() {
         }
       }}/>}
     {miniSurface}
-    <div hidden={isMiniMode && !preparingFullWindow} {...{ inert: isMiniMode ? '' : undefined }}
-      style={preparingFullWindow ? { position: 'fixed', inset: 0, opacity: 0 } : isMiniMode ? { display: 'none' } : undefined}
+    <div hidden={isMiniMode} {...{ inert: isMiniMode ? '' : undefined }}
+      style={isMiniMode ? { display: 'none' } : undefined}
       className="flex flex-col h-screen w-screen bg-slate-100/80 text-slate-800 overflow-hidden"
       onClickCapture={event => {
         const hit = event.target as Element;

@@ -27,6 +27,7 @@ export function SmoothFlipList({
 }: SmoothFlipListProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewportRef = useRef({ width: window.innerWidth, height: window.innerHeight });
+  const wasInactive = useRef(false);
   const prevTopsRef = useRef<Map<string, number>>(new Map());
   const animationsRef = useRef<Map<string, Animation>>(new Map());
   useLayoutEffect(() => () => {
@@ -83,7 +84,10 @@ export function SmoothFlipList({
     const prevTops = prevTopsRef.current;
     const isInitialRender = prevTops.size === 0;
 
-    if (!isInitialRender && !viewportChanged && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    const inactive = !!container.closest('[inert]');
+    const layoutTransition = inactive || wasInactive.current;
+    wasInactive.current = inactive;
+    if (!layoutTransition && !isInitialRender && !viewportChanged && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
       for (const el of elements) {
         const key = el.dataset.flipKey;
         if (!key) continue;

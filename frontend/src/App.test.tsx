@@ -13,7 +13,7 @@ import { setLanguage, supportedLanguages, t } from './i18n';
 // jsdom has no compositor; frame scheduling is verified by the hook tests.
 vi.mock('./hooks/useWindowPresentation', async importOriginal => ({
   ...await importOriginal<typeof import('./hooks/useWindowPresentation')>(),
-  allowWindowPaint: vi.fn(async () => {}),
+  allowWindowPaint: vi.fn(async () => true),
 }));
 
 vi.mock('framer-motion', () => ({
@@ -170,7 +170,7 @@ it('keeps the current view when a native mode change is rejected', async () => {
   expect(element.querySelector('[data-app-title-bar]')).not.toBeNull();
 });
 
-it.each(['bridge reply', 'native event'])('keeps the compact view visible until restoration and paint complete via %s', async confirmation => {
+it.each(['bridge reply', 'native event'])('keeps the compact layout until native restore and opens the selected task via %s', async confirmation => {
   const events = new Map<string, (...args: any[]) => void>();
   window.runtime = { EventsOn: (name, callback) => { events.set(name, callback); return () => events.delete(name); } };
   vi.mocked(api.GetWindowMode).mockResolvedValueOnce('mini');
@@ -182,21 +182,84 @@ it.each(['bridge reply', 'native event'])('keeps the compact view visible until 
   expect(api.SetWindowMode).toHaveBeenCalledWith('window');
   expect(element.querySelector('[data-mini-task-id="26-101"]')).not.toBeNull();
   expect(element.querySelector('main')?.closest('[inert]')).not.toBeNull();
-
-  const paint = deferred<void>();
-  vi.mocked(allowWindowPaint).mockReturnValueOnce(paint.promise);
   await act(async () => {
     if (confirmation === 'native event') events.get('window:mode-changed')!('window', 1);
     else native.resolve('window');
   });
-  expect(element.querySelector('[data-mini-task-id="26-101"]')).not.toBeNull();
-  expect(element.querySelector('main')?.closest('[inert]')).not.toBeNull();
-
-  await act(async () => paint.resolve());
   expect(element.querySelector('[data-mini-task-id]')).toBeNull();
   expect(element.querySelector('main')?.closest('[inert]')).toBeNull();
   expect(element.querySelector('[data-task-detail-panel] header')?.textContent).toContain('Alpha');
   await act(async () => native.resolve('window'));
+});
+
+function setViewport(width: number, height: number) {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: width });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: height });
+}
+
+it('commits the restored layout once the native preview reports its final viewport, then confirms the paint', async () => {
+  const events = new Map<string, (...args: any[]) => void>();
+  const emitted: unknown[][] = [];
+  window.runtime = {
+    EventsOn: (name, callback) => { events.set(name, callback); return () => events.delete(name); },
+    EventsEmit: (...args) => { emitted.push(args); },
+  };
+  vi.mocked(api.GetWindowMode).mockResolvedValueOnce('mini');
+  const native = deferred<'window'>();
+  vi.mocked(api.SetWindowMode).mockReturnValueOnce(native.promise);
+  const viewport = [window.innerWidth, window.innerHeight];
+  try {
+    await mount();
+    await act(async () => click(button('Alpha')));
+    await act(async () => events.get('window:restore-paint')!('restore-token', 1280, 800));
+    expect(element.querySelector('[data-mini-task-id="26-101"]')).not.toBeNull();
+    expect(emitted).toEqual([]);
+
+    // The restore surface uses the real paint wait: let the WebView present frames.
+    vi.mocked(window.requestAnimationFrame).mockImplementation(callback => { queueMicrotask(() => callback(0)); return 1; });
+    setViewport(1280, 800);
+    await act(async () => window.dispatchEvent(new Event('resize')));
+    expect(element.querySelector('[data-mini-task-id]')).toBeNull();
+    expect(element.querySelector('main')?.closest('[inert]')).toBeNull();
+    expect(element.querySelector('[data-task-detail-panel] header')?.textContent).toContain('Alpha');
+    expect(emitted).toEqual([['restore-token', true, document.visibilityState]]);
+
+    // After uncloaking, the native side may ask again; only the paint is reported.
+    const main = element.querySelector('main');
+    await act(async () => events.get('window:restore-paint')!('revealed-token', 1280, 800));
+    expect(element.querySelector('main')).toBe(main);
+    expect(emitted[1]).toEqual(['revealed-token', true, document.visibilityState]);
+
+    await act(async () => native.resolve('window'));
+    expect(element.querySelector('[data-task-detail-panel] header')?.textContent).toContain('Alpha');
+    expect(emitted).toHaveLength(2);
+  } finally {
+    setViewport(viewport[0], viewport[1]);
+  }
+});
+
+it('releases the native restore preview when no restore is waiting or the restore ends first', async () => {
+  const events = new Map<string, (...args: any[]) => void>();
+  const emitted: unknown[][] = [];
+  window.runtime = {
+    EventsOn: (name, callback) => { events.set(name, callback); return () => events.delete(name); },
+    EventsEmit: (...args) => { emitted.push(args); },
+  };
+  vi.mocked(api.GetWindowMode).mockResolvedValueOnce('mini');
+  const native = deferred<'window'>();
+  vi.mocked(api.SetWindowMode).mockReturnValueOnce(native.promise);
+  await mount();
+  await act(async () => events.get('window:restore-paint')!('unrequested', 1, 1));
+  expect(emitted).toEqual([['unrequested', false, document.visibilityState]]);
+
+  // Hold the viewport fallback: the native reply must release the preview itself.
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  await act(async () => click(button('Alpha')));
+  await act(async () => events.get('window:restore-paint')!('pending', 1, 1));
+  expect(emitted).toHaveLength(1);
+  await act(async () => native.resolve('window'));
+  expect(emitted[1]).toEqual(['pending', false, document.visibilityState]);
+  expect(element.querySelector('[data-task-detail-panel] header')?.textContent).toContain('Alpha');
 });
 
 it('ignores a queued native request if its starting mode is stale', async () => {

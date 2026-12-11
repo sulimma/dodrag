@@ -56,6 +56,7 @@ export interface AppSettings {
 declare global {
   interface Window {
     runtime?: {
+      EventsEmit?: (name: string, ...data: unknown[]) => void;
       EventsOn?: (eventName: string, callback: (...data: any[]) => void) => () => void;
       BrowserOpenURL?: (url: string) => void;
       OnFileDrop?: (callback: (x: number, y: number, paths: string[]) => void, useDropTarget?: boolean) => void;
@@ -288,6 +289,14 @@ export const eventBridge = {
   async showWindowSystemMenu(): Promise<void> { await nativeMethod('ShowWindowSystemMenu')(); },
   onWindowMaximizedChanged(callback: (maximized: boolean) => void): () => void {
     return window.runtime?.EventsOn?.('window:maximized-changed', callback) ?? (() => {});
+  },
+  onRestorePaint(callback: (token: string, width: number, height: number) => void): () => void {
+    return window.runtime?.EventsOn?.('window:restore-paint', callback) ?? (() => {});
+  },
+  // `painted` is false when no frame could be observed; the visibility state is
+  // only reported for native window diagnostics.
+  confirmRestorePaint(token: string, painted: boolean): void {
+    window.runtime?.EventsEmit?.(token, painted, document.visibilityState);
   },
   async getWindowMode(): Promise<WindowMode> { return nativeMethod('GetWindowMode')(); },
   async setWindowMode(mode: WindowMode): Promise<WindowMode> { return nativeMethod('SetWindowMode')(mode); },

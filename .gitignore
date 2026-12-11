@@ -2,6 +2,8 @@
 dodrag.exe
 dodrag_app.exe
 *.exe
+# Replaced executables that were still running at build time
+*.exe~*.TMP
 *.db
 *.db-shm
 *.db-wal

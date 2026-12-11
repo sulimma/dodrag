@@ -3,6 +3,7 @@ package main
 import (
 	"errors"
 	"math"
+	"strconv"
 	"time"
 	"unsafe"
 
@@ -116,11 +117,14 @@ func (a *App) setWindowMode(mode WindowMode) (WindowMode, error) {
 	if mini.offset == nil {
 		mini.monitor = mon.DeviceName
 	}
+	ctx, editorReady := a.ctx, a.editorReady
 	placement := a.savedPlacement
 	a.mu.Unlock()
 	// No Wails API is called under mu. Native activation does not enter this
 	// geometry path; focus-only clicks preserve normal/maximized placement.
 	inMiniModeAtomic.Store(mode == WindowModeMini)
+	// Map the saved normal geometry to the last visible monitor before restoring.
+	fittedRect := fitWindowRect(savedRect, mon.WorkArea)
 	var err error
 	switch mode {
 	case WindowModeTaskbar:
@@ -135,40 +139,25 @@ func (a *App) setWindowMode(mode WindowMode) (WindowMode, error) {
 		mini = applyMiniWindowBoundsNative(hwnd, mini, width, height, activateMini, old == WindowModeWindow)
 		err = verifyWindowGeometryNative(hwnd, language)
 	case WindowModeWindow:
-		// Map the saved normal geometry to the last visible monitor before restoring.
-		savedRect = fitWindowRect(savedRect, mon.WorkArea)
-		normal := placement
-		normalBounds := savedRect
-		if normal.Length != 0 {
-			if normal.ShowCmd != swShowMaximized {
-				normal.ShowCmd = swShowNormal
-			}
-			normal.Flags &^= 2
-			// WINDOWPLACEMENT uses workspace coordinates; fit normal bounds in
-			// screen coordinates before converting to the destination workspace.
-			rect := normal.RcNormalPosition
-			if source, ok := isRectOnAnyMonitor(rect); ok {
-				dx, dy := source.WorkArea.Left-source.MonitorArea.Left, source.WorkArea.Top-source.MonitorArea.Top
-				rect.Left += dx
-				rect.Right += dx
-				rect.Top += dy
-				rect.Bottom += dy
-			}
-			normalBounds = fitWindowRect(rect, mon.WorkArea)
-			dx, dy := mon.WorkArea.Left-mon.MonitorArea.Left, mon.WorkArea.Top-mon.MonitorArea.Top
-			normal.RcNormalPosition = winRect{
-				Left: normalBounds.Left - dx, Top: normalBounds.Top - dy,
-				Right: normalBounds.Right - dx, Bottom: normalBounds.Bottom - dy,
-			}
+		normal, target := normalRestoreTarget(fittedRect, placement, mon)
+		if nativeWindowDiagnostics {
+			logRestorePreview("request from=" + string(old) + " iconic=" + strconv.FormatBool(isWindowMinimizedNative(hwnd)))
 		}
 		switch {
 		case old == WindowModeMini && !isWindowMinimizedNative(hwnd):
-			err = expandMiniWindowNative(hwnd, savedStyle, normalBounds, mon.WorkArea, normal)
+			// Windows animates only state changes such as restore from the taskbar;
+			// the compact window changes bounds, so the transition is composed here.
+			err = restoreWithPreview(ctx, editorReady, hwnd, func() error {
+				return expandMiniWindowNative(hwnd, savedStyle, target, normal)
+			})
+			if err == nil {
+				procSetForegroundWindow.Call(hwnd)
+			}
 		case normal.Length == 0:
-			savedRect = restoreNormalWindowBoundsNative(hwnd, savedStyle, savedRect)
+			fittedRect = restoreNormalWindowBoundsNative(hwnd, savedStyle, target)
 		default:
 			// Apply the frame while still iconic for the native taskbar animation.
-			restoreNormalWindowBoundsNative(hwnd, savedStyle, savedRect, true)
+			restoreNormalWindowBoundsNative(hwnd, savedStyle, fittedRect, true)
 			if result, _, placementErr := procSetWindowPlacement.Call(hwnd, uintptr(unsafe.Pointer(&normal))); result == 0 {
 				err = placementErr
 			} else {
@@ -184,7 +173,7 @@ func (a *App) setWindowMode(mode WindowMode) (WindowMode, error) {
 		// A failed native transition restores a reachable normal surface; never claim
 		// mini while showing the normal layout.
 		inMiniModeAtomic.Store(false)
-		restoreNormalWindowBoundsNative(hwnd, savedStyle, fitWindowRect(savedRect, mon.WorkArea))
+		restoreNormalWindowBoundsNative(hwnd, savedStyle, fittedRect)
 		mode = WindowModeWindow
 	}
 	a.mu.Lock()
@@ -198,7 +187,6 @@ func (a *App) setWindowMode(mode WindowMode) (WindowMode, error) {
 		a.lastVisibleMonitor = mini.monitor
 		_ = a.saveSettingsLocked()
 	}
-	ctx := a.ctx
 	revision := a.modeRevision.Load()
 	a.mu.Unlock()
 	if ctx != nil {
@@ -207,23 +195,48 @@ func (a *App) setWindowMode(mode WindowMode) (WindowMode, error) {
 	return mode, err
 }
 
-// Expand with the normal Wails frame from the first animation frame onwards.
-// The final normal bounds are the last frame. For maximized windows WebView2
-// uses the monitor work area, so maximize only after arriving at that client area.
-func expandMiniWindowNative(hwnd, savedStyle uintptr, normalBounds, workArea winRect, normal windowPlacement) error {
-	maximized := normal.Length != 0 && normal.ShowCmd == swShowMaximized
-	target := normalBounds
-	if maximized {
-		target = workArea
+// normalRestoreTarget returns the placement to apply and the window bounds the
+// restore ends at: the fitted normal bounds, or the work area when maximized.
+// fittedRect is the saved normal rectangle already fitted into mon's work area.
+func normalRestoreTarget(fittedRect winRect, placement windowPlacement, mon desktopMonitor) (windowPlacement, winRect) {
+	normal := placement
+	normalBounds := fittedRect
+	if normal.Length != 0 {
+		if normal.ShowCmd != swShowMaximized {
+			normal.ShowCmd = swShowNormal
+		}
+		normal.Flags &^= 2
+		// WINDOWPLACEMENT uses workspace coordinates; fit normal bounds in
+		// screen coordinates before converting to the destination workspace.
+		rect := normal.RcNormalPosition
+		if source, ok := isRectOnAnyMonitor(rect); ok {
+			dx, dy := source.WorkArea.Left-source.MonitorArea.Left, source.WorkArea.Top-source.MonitorArea.Top
+			rect.Left += dx
+			rect.Right += dx
+			rect.Top += dy
+			rect.Bottom += dy
+		}
+		normalBounds = fitWindowRect(rect, mon.WorkArea)
+		dx, dy := mon.WorkArea.Left-mon.MonitorArea.Left, mon.WorkArea.Top-mon.MonitorArea.Top
+		normal.RcNormalPosition = winRect{
+			Left: normalBounds.Left - dx, Top: normalBounds.Top - dy,
+			Right: normalBounds.Right - dx, Bottom: normalBounds.Bottom - dy,
+		}
 	}
+	if normal.ShowCmd == swShowMaximized {
+		return normal, mon.WorkArea
+	}
+	return normal, normalBounds
+}
 
+// Commit the final frame and placement while the compositor owns the transition.
+func expandMiniWindowNative(hwnd, savedStyle uintptr, target winRect, normal windowPlacement) error {
+	maximized := normal.Length != 0 && normal.ShowCmd == swShowMaximized
 	applyNormalWindowStyleNative(hwnd, savedStyle, false)
 	expandingMiniAtomic.Store(true)
 	defer expandingMiniAtomic.Store(false)
-	if !animateMiniTransitionNative(hwnd, target, swpFrameChanged) {
-		if err := setTransitionWindowBoundsNative(hwnd, target, swpFrameChanged); err != nil {
-			return err
-		}
+	if err := setTransitionWindowBoundsNative(hwnd, target, swpFrameChanged); err != nil {
+		return err
 	}
 
 	if maximized {
@@ -232,7 +245,6 @@ func expandMiniWindowNative(hwnd, savedStyle uintptr, normalBounds, workArea win
 		}
 	}
 	procSetWindowPos.Call(hwnd, hwndNoTopMost, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
-	procSetForegroundWindow.Call(hwnd)
 	updateTaskbarSystemMenu(hwnd, false)
 	return nil
 }
@@ -246,28 +258,47 @@ func animateMiniTransitionNative(hwnd uintptr, to winRect, firstFrameFlags uintp
 	if visible, _, _ := procIsWindowVisible.Call(hwnd); visible == 0 {
 		return false
 	}
-	const spiGetClientAreaAnimation = 0x1042
-	var enabled int32
-	if result, _, _ := procSystemParametersInfoW.Call(spiGetClientAreaAnimation, 0, uintptr(unsafe.Pointer(&enabled)), 0); result == 0 || enabled == 0 {
+	if !windowAnimationsEnabled() {
 		return false
 	}
+	// Shrinking moves the live window: the compact layout is already committed,
+	// so the WebView has no destination layout to catch up with. Expansion uses
+	// restoreWithPreview instead.
+	return animateWindowFrames(from, to, miniTransitionDuration, smoothStep, func(rect winRect) bool {
+		err := setTransitionWindowBoundsNative(hwnd, rect, firstFrameFlags)
+		firstFrameFlags = 0
+		return err == nil
+	})
+}
 
-	const duration = 160 * time.Millisecond
+const miniTransitionDuration = 160 * time.Millisecond
+
+func windowAnimationsEnabled() bool {
+	const spiGetClientAreaAnimation = 0x1042
+	var enabled int32
+	result, _, _ := procSystemParametersInfoW.Call(spiGetClientAreaAnimation, 0, uintptr(unsafe.Pointer(&enabled)), 0)
+	return result != 0 && enabled != 0
+}
+
+// animateWindowFrames draws one frame per DWM composition. Progress follows the
+// clock, so a late frame never slows the transition down.
+func animateWindowFrames(from, to winRect, duration time.Duration, ease func(float64) float64, draw func(winRect) bool) bool {
 	start := time.Now()
-	ticker := time.NewTicker(16 * time.Millisecond)
-	defer ticker.Stop()
-	for range ticker.C {
-		progress := float64(time.Since(start)) / float64(duration)
-		if err := setTransitionWindowBoundsNative(hwnd, interpolateWindowRect(from, to, progress), firstFrameFlags); err != nil {
+	for {
+		progress := min(1, float64(time.Since(start))/float64(duration))
+		if !draw(interpolateWindowRect(from, to, ease(progress))) {
 			return false
 		}
-		firstFrameFlags = 0
 		if progress >= 1 {
 			return true
 		}
+		waitForComposition()
 	}
-	return false
 }
+
+func smoothStep(t float64) float64 { return t * t * (3 - 2*t) }
+
+func easeOutCubic(t float64) float64 { return 1 - math.Pow(1-t, 3) }
 
 func setTransitionWindowBoundsNative(hwnd uintptr, rect winRect, flags uintptr) error {
 	// During expansion, early frames may be smaller than the normal track minimum.
@@ -280,9 +311,9 @@ func setTransitionWindowBoundsNative(hwnd uintptr, rect winRect, flags uintptr) 
 	return nil
 }
 
+// interpolateWindowRect interpolates linearly; callers apply their easing first.
 func interpolateWindowRect(from, to winRect, progress float64) winRect {
-	t := min(1, max(0, progress))
-	eased := t * t * (3 - 2*t)
+	eased := min(1, max(0, progress))
 	edge := func(start, end int32) int32 {
 		return int32(math.Round(float64(start) + (float64(end)-float64(start))*eased))
 	}
